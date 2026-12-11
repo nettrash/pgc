@@ -357,7 +357,8 @@ BEFORE INSERT ON test_schema.trigger_order_test
 FOR EACH ROW EXECUTE FUNCTION test_schema.fn_order_from();
 
 -- Drop-order dependency scenario intentionally removed in TO to test drop ordering
--- (drop_status type, drop_parent partitioned table, drop_child partition, drop_orders FK, trg_drop_orders trigger)
+-- (drop_status type, drop_parent partitioned table, drop_child partition, drop_orders FK,
+-- trg_drop_orders trigger, issue259_row_type_rows returning SETOF drop_orders)
 
 -- Partition type-change scenario (TO): partition key switches to UUID to force recreate
 CREATE TABLE test_schema.part_type_change_parent (

@@ -370,6 +370,13 @@ CREATE TRIGGER trg_drop_orders
 BEFORE INSERT ON test_schema.drop_orders
 FOR EACH ROW EXECUTE FUNCTION test_schema.drop_fn();
 
+-- Issue #259: the signature's row-type dependency is independent of the
+-- string body. This function must be dropped before its result table.
+CREATE FUNCTION test_schema.issue259_row_type_rows(p_id integer DEFAULT NULL)
+RETURNS SETOF test_schema.drop_orders
+LANGUAGE sql STABLE
+AS 'SELECT * FROM test_schema.drop_orders WHERE p_id IS NULL OR id = p_id';
+
 CREATE OR REPLACE FUNCTION test_schema.get_users_by_status(p_status test_schema.status_type)
 RETURNS TABLE(user_id integer, username varchar, email varchar)
 LANGUAGE plpgsql
