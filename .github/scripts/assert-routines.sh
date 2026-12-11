@@ -48,5 +48,15 @@ if [ "$ver" -ge 190000 ]; then
   expect "PG19 SET search_path TO NULL" "select array_to_string(proconfig, ' ; ') from pg_proc where oid = 'test_schema.pg19_routines_guc_to_null()'::regprocedure" 'search_path='
   expect "PG19 SET temp_tablespaces TO NULL" "select array_to_string(proconfig, ' ; ') from pg_proc where oid = 'test_schema.pg19_routines_guc_null_proc()'::regprocedure" 'temp_tablespaces='
 fi
+# Issue #259: a string body does not remove the signature's hard dependency
+# on a table's row type. The function must go before its SETOF result table.
+line_of() { { grep -nF "$2" "${OUTPUT_SQL:-/tmp/output.sql}" || true; } | head -1 | cut -d: -f1; }
+drop_row_fn=$(line_of unused "drop function if exists test_schema.issue259_row_type_rows (p_id integer) cascade;")
+drop_row_table=$(line_of unused "drop table if exists test_schema.drop_orders;")
+if [ -z "$drop_row_fn" ] || [ -z "$drop_row_table" ] || [ "$drop_row_fn" -ge "$drop_row_table" ]; then
+  echo "::error::routines: issue259_row_type_rows must be dropped before drop_orders (lines '$drop_row_fn' '$drop_row_table')"
+  fail=1
+fi
+expect "SETOF result-table function removed" "select to_regprocedure('test_schema.issue259_row_type_rows(integer)') is null" "t"
 [ "$fail" -eq 0 ] && echo "routines: a matches b (server_version_num $ver)"
 exit "$fail"

@@ -148,10 +148,11 @@ pub struct Comparer {
     sequence_post_script: String,
     trigger_post_script: String,
     dropped_views: HashMap<String, bool>,
-    // FROM routines with a SQL-standard body that `drop_views` dropped ahead of
-    // the relation DDL, keyed (schema, name, arguments) as dumped. The routine
-    // phase re-creates the ones TO still has, as new routines, and does not
-    // drop them a second time.
+    // FROM routines that `drop_views` dropped ahead of the relation DDL,
+    // keyed (schema, name, arguments) as dumped: SQL-standard bodies using a
+    // changed object, or signatures using a dropped table's row type. The
+    // routine phase re-creates the ones TO still has, as new routines, and
+    // does not drop them a second time.
     predropped_routines: HashSet<(String, String, String)>,
     // FROM routines, keyed like `predropped_routines`, that the routine
     // phase's `DROP … CASCADE` of another routine takes along although TO
@@ -5789,8 +5790,8 @@ impl Comparer {
     /// `drop_views`, before any of it runs. Three kinds of dependent read it,
     /// each of which has to be out of the way first: views
     /// ([`Comparer::dependent_view_keys`], which look at the tables only),
-    /// routines with a SQL-standard body
-    /// (`Comparer::sql_body_routine_predrop_seeds`) and rules
+    /// routines whose body or signature blocks the change
+    /// (`Comparer::routine_predrop_seeds`) and rules
     /// (`Comparer::plan_rule_drops`). Every relation and column key is
     /// normalized the way `normalized_view_key` / `normalized_view_reference`
     /// produce them.
@@ -6060,8 +6061,8 @@ impl Comparer {
         )
     }
 
-    /// FROM routines with a SQL-standard body that must be dropped before the
-    /// relation DDL runs, as indices into `self.from.routines`.
+    /// FROM routines that must be dropped before the relation DDL runs, as
+    /// indices into `self.from.routines`.
     ///
     /// Unlike a string body, a SQL-standard body (`BEGIN ATOMIC … END` /
     /// `RETURN expr`) is a hard `pg_depend` dependent of every relation,
@@ -6074,30 +6075,37 @@ impl Comparer {
     /// left a migration that failed, or needed a second run, or never
     /// converged at all.
     ///
-    /// A routine is a seed when its body uses, per `changes`
+    /// A routine is a body seed when its body uses, per `changes`
     /// (`Comparer::relation_changes`), a table the table phase drops or
     /// rebuilds, a column it drops, retypes or re-adds (both exactly as
     /// `Comparer::dependent_view_keys` decides them for views), a sequence or
     /// foreign table the migration drops (a foreign table whose server changes
     /// is dropped and recreated), a foreign-table column it drops or retypes,
     /// a routine it drops and re-creates (`Comparer::routine_is_recreated`),
-    /// or an operator it drops and re-creates. `drop_views` adds whatever else
-    /// has to go with them — a routine reading a view being dropped among them
-    /// — and drops them all, dependents first; the routine phase re-creates
-    /// the ones TO still has.
+    /// or an operator it drops and re-creates.
+    ///
+    /// Independently of its body, a routine whose return or argument type is a
+    /// table's row type is a hard dependent of that table. Those are seeds too
+    /// when the table goes, for either body kind (issue #259). The dump's
+    /// `pg_get_function_result` / `pg_get_function_identity_arguments` text
+    /// supplies the types, matched qualified or unqualified as in
+    /// `Comparer::view_drop_blockers`. A column change does not seed one: the
+    /// dependency is on the table's row type, not on that column.
+    ///
+    /// `drop_views` adds whatever else has to go with the seeds — a routine
+    /// reading a view being dropped among them — and drops them all,
+    /// dependents first; the routine phase re-creates the ones TO still has.
     ///
     /// A routine whose **argument default** calls a routine the routine phase
-    /// drops with `CASCADE` is not a seed: that `CASCADE` runs after the table
-    /// phase, which may create objects calling the routine, so it is left to
-    /// the routine phase (`Comparer::plan_cascade_victims`). One whose default
-    /// calls a routine dropped *here* goes with it, as the expansion in
-    /// `Comparer::plan_view_drops` works out.
+    /// drops with `CASCADE` is not a seed on that account: that `CASCADE` runs
+    /// after the table phase, which may create objects calling the routine, so
+    /// it is left to the routine phase (`Comparer::plan_cascade_victims`). One
+    /// whose default calls a routine dropped *here* goes with it, as the
+    /// expansion in `Comparer::plan_view_drops` works out.
     ///
-    /// Empty with `use_drop` off (the table drops are commented out then too)
-    /// and for dumps without SQL-standard bodies, so their output is
-    /// unchanged.
-    fn sql_body_routine_predrop_seeds(&self, changes: &RelationChanges) -> Vec<usize> {
-        if !self.use_drop || !self.from.routines.iter().any(|r| r.is_sql_body) {
+    /// Empty with `use_drop` off (the table drops are commented out then too).
+    fn routine_predrop_seeds(&self, changes: &RelationChanges) -> Vec<usize> {
+        if !self.use_drop {
             return Vec::new();
         }
         self.from
@@ -6105,9 +6113,9 @@ impl Comparer {
             .iter()
             .enumerate()
             .filter(|(_, routine)| {
-                let deps = &routine.sql_body_dependencies;
-                routine.is_sql_body
-                    && (deps.relations.iter().any(|rel| changes.relation_goes(rel))
+                let body_blocks = routine.is_sql_body && {
+                    let deps = &routine.sql_body_dependencies;
+                    deps.relations.iter().any(|rel| changes.relation_goes(rel))
                         || deps.columns.iter().any(|col| changes.column_changes(col))
                         || deps
                             .routines
@@ -6116,7 +6124,23 @@ impl Comparer {
                         || deps
                             .operators
                             .iter()
-                            .any(|key| changes.rebuilt_operators.contains(key)))
+                            .any(|key| changes.rebuilt_operators.contains(key))
+                };
+                body_blocks
+                    || self.from.tables.iter().any(|table| {
+                        changes
+                            .wholesale_tables
+                            .contains(&Self::normalized_view_key(&table.schema, &table.name))
+                            && (Self::text_mentions_relation(
+                                &routine.return_type,
+                                &table.schema,
+                                &table.name,
+                            ) || Self::text_mentions_relation(
+                                &routine.arguments,
+                                &table.schema,
+                                &table.name,
+                            ))
+                    })
             })
             .map(|(idx, _)| idx)
             .collect()
@@ -6134,7 +6158,7 @@ impl Comparer {
     /// re-created right after the routine it calls, with its privileges, and
     /// so are the objects calling it. A SQL-standard body calling a
     /// re-created routine is dropped by `drop_views` already (see
-    /// `Comparer::sql_body_routine_predrop_seeds`), but one whose argument
+    /// `Comparer::routine_predrop_seeds`), but one whose argument
     /// default calls it is left to the routine phase: dropping it ahead of
     /// the table phase would make every table object calling it fail to
     /// create there. Matched by name where the catalog gives no more, as
@@ -10203,8 +10227,8 @@ impl Comparer {
     }
 
     /// Drop the FROM views that are going away or have to be rebuilt, and the
-    /// routines with a SQL-standard body in the way of a change (see
-    /// `Comparer::sql_body_routine_predrop_seeds`), in reverse dependency
+    /// routines whose body or signature is in the way of a change (see
+    /// `Comparer::routine_predrop_seeds`), in reverse dependency
     /// order, and record each in `dropped_views` / `predropped_routines`.
     ///
     /// The rules that have to be out of the way first — FROM-only rules, and
@@ -10380,9 +10404,8 @@ impl Comparer {
     /// What `drop_views` drops, in drop order (dependents first): the FROM
     /// views going away or being rebuilt, the views the routine phase's
     /// `CASCADE` would take along with what reads them
-    /// (`Comparer::views_cascaded_with_readers`), and the routines with a
-    /// SQL-standard body that go with them (see
-    /// `Comparer::sql_body_routine_predrop_seeds`).
+    /// (`Comparer::views_cascaded_with_readers`), and the routines whose body
+    /// or signature goes with them (see `Comparer::routine_predrop_seeds`).
     /// A view's drop is active only with `use_drop`; otherwise it is emitted
     /// commented out. Routines are only ever planned with `use_drop`.
     fn plan_view_drops(&self, changes: &RelationChanges) -> Vec<ViewPhaseDrop> {
@@ -10459,13 +10482,14 @@ impl Comparer {
             }
         }
 
-        // Routines with a SQL-standard body are hard dependents of what they
-        // use (see `Comparer::sql_body_routine_predrop_seeds`). The ones in the
-        // way of a drop or rebuild ride along with the views: dropped here,
-        // before any table DDL, and re-created from the TO dump by
-        // `compare_routines_and_views`, after the objects they use. Indices
+        // Routines are hard dependents of the relations, routines and
+        // operators their SQL-standard bodies use, and of tables whose row
+        // types their signatures use (see `Comparer::routine_predrop_seeds`).
+        // The ones in the way of a drop or rebuild ride along with the views:
+        // dropped here, before any table DDL, and re-created from the TO dump
+        // by `compare_routines_and_views`, after the objects they use. Indices
         // into `self.from.routines`.
-        let seeds: Vec<usize> = self.sql_body_routine_predrop_seeds(changes);
+        let seeds: Vec<usize> = self.routine_predrop_seeds(changes);
         let base_candidates = candidates;
         let expanding_at_all = !base_candidates.is_empty() || !seeds.is_empty();
 
@@ -17551,8 +17575,8 @@ enum ViewPhaseDrop {
         key: String,
         active: bool,
     },
-    /// A FROM routine with a SQL-standard body, as an index into
-    /// `from.routines`.
+    /// A FROM routine whose body or signature is in the way of relation DDL,
+    /// as an index into `from.routines`.
     Routine(usize),
     /// A FROM routine, as an index into `from.routines`, that is in the way
     /// of the migration but is *not* dropped ahead of it: its `DROP …

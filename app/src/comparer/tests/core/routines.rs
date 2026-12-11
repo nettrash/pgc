@@ -1,14 +1,226 @@
 //! Tests for `compare_routines` and `compare_routines_and_views`: drop and
 //! recreate rules, dependency ordering, overloads, owner and config changes.
 
-use super::helpers::issue189_view;
+use super::helpers::{int_column, issue189_view};
 use crate::comparer::core::*;
 use crate::config::dump_config::DumpConfig;
 use crate::config::grants_mode::GrantsMode;
 use crate::dump::routine::{AggregateInfo, Routine};
 use crate::dump::schema::Schema;
+use crate::dump::table::Table;
 use crate::dump::view::View;
 use sqlx::postgres::types::Oid;
+
+/// `test_schema.<name>`, with a string SQL body and the dumped signature.
+fn issue259_routine(name: &str, arguments: &str, return_type: &str) -> Routine {
+    Routine::new(
+        "test_schema".to_string(),
+        Oid(259),
+        name.to_string(),
+        "sql".to_string(),
+        "function".to_string(),
+        return_type.to_string(),
+        arguments.to_string(),
+        None,
+        None,
+        "select * from test_schema.test_table".to_string(),
+    )
+}
+
+fn issue259_table() -> Table {
+    Table::new(
+        "test_schema".to_string(),
+        "test_table".to_string(),
+        "test_schema".to_string(),
+        "test_table".to_string(),
+        "postgres".to_string(),
+        None,
+        vec![int_column("test_schema", "test_table", "id", 1)],
+        vec![],
+        vec![],
+        vec![],
+        None,
+    )
+}
+
+async fn issue259_compare(from: Dump, to: Dump, use_drop: bool) -> String {
+    let mut comparer = Comparer::new(from, to, use_drop, false, true, GrantsMode::Ignore);
+    comparer.compare().await.unwrap();
+    comparer.get_script()
+}
+
+#[tokio::test]
+async fn a_from_only_setof_function_is_dropped_before_its_row_type_table() {
+    // Issue #259: a string body does not make the return-type dependency
+    // optional. PostgreSQL refuses DROP TABLE while this function exists.
+    let mut from = Dump::new(DumpConfig::default());
+    from.tables.push(issue259_table());
+    from.routines.push(issue259_routine(
+        "test_func",
+        "p_id integer",
+        "SETOF test_schema.test_table",
+    ));
+    let to = Dump::new(DumpConfig::default());
+
+    let script = issue259_compare(from, to, true).await;
+    let drop_function = "drop function if exists test_schema.test_func (p_id integer) cascade;";
+    let drop_table = "drop table if exists test_schema.test_table;";
+    assert_eq!(script.matches(drop_function).count(), 1, "{script}");
+    assert!(
+        script.find(drop_function).unwrap() < script.find(drop_table).unwrap(),
+        "{script}"
+    );
+}
+
+#[tokio::test]
+async fn a_from_only_row_type_argument_is_dropped_before_its_table() {
+    let mut from = Dump::new(DumpConfig::default());
+    from.tables.push(issue259_table());
+    from.routines.push(issue259_routine(
+        "accept_row",
+        "p_row test_schema.test_table",
+        "integer",
+    ));
+    let to = Dump::new(DumpConfig::default());
+
+    let script = issue259_compare(from, to, true).await;
+    let drop_function =
+        "drop function if exists test_schema.accept_row (p_row test_schema.test_table) cascade;";
+    assert!(
+        script.find(drop_function).unwrap()
+            < script
+                .find("drop table if exists test_schema.test_table;")
+                .unwrap(),
+        "{script}"
+    );
+}
+
+#[tokio::test]
+async fn a_quoted_row_type_array_argument_is_dropped_before_its_table() {
+    let mut from = Dump::new(DumpConfig::default());
+    from.tables.push(Table::new(
+        "\"Test Schema\"".to_string(),
+        "\"Mixed Row\"".to_string(),
+        "\"Test Schema\"".to_string(),
+        "\"Mixed Row\"".to_string(),
+        "postgres".to_string(),
+        None,
+        vec![int_column("\"Test Schema\"", "\"Mixed Row\"", "id", 1)],
+        vec![],
+        vec![],
+        vec![],
+        None,
+    ));
+    let mut routine = issue259_routine(
+        "accept_rows",
+        "p_rows \"Test Schema\".\"Mixed Row\"[]",
+        "integer",
+    );
+    routine.schema = "\"Test Schema\"".to_string();
+    routine.hash();
+    from.routines.push(routine);
+
+    let script = issue259_compare(from, Dump::new(DumpConfig::default()), true).await;
+    let drop_function = "drop function if exists \"Test Schema\".accept_rows (p_rows \"Test Schema\".\"Mixed Row\"[]) cascade;";
+    let drop_table = "drop table if exists \"Test Schema\".\"Mixed Row\";";
+    assert!(
+        script.find(drop_function).unwrap() < script.find(drop_table).unwrap(),
+        "{script}"
+    );
+}
+
+#[tokio::test]
+async fn a_kept_setof_function_is_recreated_after_its_recreated_table() {
+    let mut from = Dump::new(DumpConfig::default());
+    from.tables.push(issue259_table());
+    from.routines.push(issue259_routine(
+        "test_func",
+        "p_id integer",
+        "SETOF test_schema.test_table",
+    ));
+    let mut to = from.clone();
+    to.tables[0].partition_key = Some("RANGE (id)".to_string());
+    to.tables[0].hash();
+
+    let script = issue259_compare(from, to, true).await;
+    let drop_function = "drop function if exists test_schema.test_func (p_id integer) cascade;";
+    let drop_table = "drop table if exists test_schema.test_table;";
+    let create_table = "create table test_schema.test_table";
+    let create_function = "create or replace function test_schema.test_func(p_id integer)";
+    assert_eq!(script.matches(drop_function).count(), 1, "{script}");
+    assert_eq!(script.matches(create_function).count(), 1, "{script}");
+    for pair in [
+        (drop_function, drop_table),
+        (drop_table, create_table),
+        (create_table, create_function),
+    ] {
+        assert!(
+            script.find(pair.0).unwrap() < script.find(pair.1).unwrap(),
+            "expected {:?} before {:?}:\n{script}",
+            pair.0,
+            pair.1
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_changed_row_type_argument_does_not_drop_the_new_overload() {
+    // The TO signature differs, so the pre-drop must not make the new
+    // function look like something to create afresh after dropping it.
+    let mut from = Dump::new(DumpConfig::default());
+    from.tables.push(issue259_table());
+    from.routines.push(issue259_routine(
+        "test_func",
+        "p_id integer",
+        "SETOF test_schema.test_table",
+    ));
+    let mut to = from.clone();
+    to.routines[0] = issue259_routine(
+        "test_func",
+        "p_row test_schema.test_table",
+        "SETOF test_schema.test_table",
+    );
+
+    let script = issue259_compare(from, to, true).await;
+    assert_eq!(
+        script
+            .matches("drop function if exists test_schema.test_func")
+            .count(),
+        1,
+        "{script}"
+    );
+    assert_eq!(
+        script
+            .matches(
+                "create or replace function test_schema.test_func(p_row test_schema.test_table)"
+            )
+            .count(),
+        1,
+        "{script}"
+    );
+}
+
+#[tokio::test]
+async fn row_type_pre_drops_remain_inactive_without_use_drop() {
+    let mut from = Dump::new(DumpConfig::default());
+    from.tables.push(issue259_table());
+    from.routines.push(issue259_routine(
+        "test_func",
+        "p_id integer",
+        "SETOF test_schema.test_table",
+    ));
+    let to = Dump::new(DumpConfig::default());
+
+    let script = issue259_compare(from, to, false).await;
+    assert!(
+        script.contains("-- drop table if exists test_schema.test_table;"),
+        "{script}"
+    );
+    assert!(
+        script.contains("-- drop function if exists test_schema.test_func (p_id integer) cascade;"),
+        "{script}"
+    );
+}
 
 #[tokio::test]
 async fn compare_routines_drops_and_recreates_on_return_type_change() {

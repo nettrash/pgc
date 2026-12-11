@@ -89,7 +89,7 @@ These schemas are designed to test comparison capabilities for the following Pos
 - **order_items**: completely removed
 - **drop_parent**: partitioned table removed
 - **drop_child**: partition removed
-- **drop_orders**: table with FK and trigger removed
+- **drop_orders**: table with FK and trigger removed. The FROM-only string-body function `issue259_row_type_rows(integer)` returns `SETOF drop_orders`; its row-type dependency requires `DROP FUNCTION` before `DROP TABLE` (issue #259).
 - **sensor_data**: 3-level partition hierarchy removed (`sensor_data` → `sensor_data_eu` → `sensor_data_eu_1`)
 
 #### Added Tables
@@ -153,6 +153,7 @@ These schemas are designed to test comparison capabilities for the following Pos
 - **calculate_order_total()**: depends on removed `orders` table
 - **get_user_order_count()**: depends on removed `orders` table
 - **drop_fn()**: trigger function for removed `drop_orders` table
+- **issue259_row_type_rows()**: returns `SETOF drop_orders`; dropped before the table regardless of its string SQL body (issue #259).
 - **get_products_by_priority()**: depends on removed `priority_type` enum
 - **normalize_email_from()**: FROM-only function (IMMUTABLE LEAKPROOF PARALLEL SAFE)
 - **concat_agg_sfunc()**: support function for removed `concat_agg` aggregate

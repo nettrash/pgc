@@ -1,3 +1,19 @@
+2026-12-11      v1.1.1
+
+                Bug fixes:
+                    - Resolved issue #259 (a migration dropped a table
+                      before a function whose return or argument type
+                      used that table's row type). PostgreSQL refuses
+                      the DROP TABLE while the function depends on the
+                      type, whatever language the function body uses,
+                      but the pre-drop plan considered only dependencies
+                      of SQL-standard bodies. The plan now includes
+                      return- and argument-type dependencies for every
+                      routine body kind, including a function returning
+                      SETOF the table. The function is dropped before
+                      the table, and one TO still has is created again
+                      after a dropped-and-recreated table.
+
 2026-11-25      v1.1.0
 
                 Adds support for PostgreSQL 19, which pgc now dumps,
